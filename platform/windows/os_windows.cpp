@@ -502,12 +502,37 @@ Error OS_Windows::open_dynamic_library(const String &p_path, void *&p_library_ha
 	PRemoveDllDirectory remove_dll_directory = (PRemoveDllDirectory)(void *)GetProcAddress(GetModuleHandle("kernel32.dll"), "RemoveDllDirectory");
 
 	bool has_dll_directory_api = ((add_dll_directory != nullptr) && (remove_dll_directory != nullptr));
+	// Determ customization: GDExtension dependency DLLs live in a subfolder
+	// (project bin/) and in the machine GStreamer install, neither of which
+	// LOAD_LIBRARY_SEARCH_DEFAULT_DIRS reaches. Add them as extra DLL search
+	// directories so the extension's deps resolve without copying them next to
+	// the executable. See determ-conan-recipes godot-custom patch notes.
 	DLL_DIRECTORY_COOKIE cookie = nullptr;
+	DLL_DIRECTORY_COOKIE cookie_gstreamer = nullptr;
+	DLL_DIRECTORY_COOKIE cookie_project_bin = nullptr;
 
 	String dll_path = fix_path(load_path);
 	String dll_dir = fix_path(ProjectSettings::get_singleton()->globalize_path(load_path.get_base_dir()));
 	if (p_data != nullptr && p_data->also_set_library_path && has_dll_directory_api) {
+		// (1) the extension's own folder (upstream behavior)
 		cookie = add_dll_directory((LPCWSTR)(dll_dir.utf16().get_data()));
+		print_verbose("Added extension folder to the DLL search path");
+
+		// (2) the machine GStreamer bin folder, located via the env var the
+		//     GStreamer MSVC installer sets (so users need not extend PATH)
+		if (has_environment("GSTREAMER_1_0_ROOT_MSVC_X86_64")) {
+			String gstreamer_bin = get_environment("GSTREAMER_1_0_ROOT_MSVC_X86_64").replace("\\", "/").path_join("bin/");
+			cookie_gstreamer = add_dll_directory((LPCWSTR)(gstreamer_bin.utf16().get_data()));
+			print_verbose("Added GStreamer library's bin folder to the DLL search path");
+		}
+
+#ifndef TOOLS_ENABLED
+		// (3) exported project only: dependency DLLs are placed in <exe>/bin
+		//     by the .gdextension [dependencies] "bin" target
+		String project_bin = get_executable_path().get_base_dir().path_join("bin/");
+		cookie_project_bin = add_dll_directory((LPCWSTR)(project_bin.utf16().get_data()));
+		print_verbose("Added project bin folder to the DLL search path");
+#endif
 	}
 
 	p_library_handle = (void *)LoadLibraryExW((LPCWSTR)(dll_path.utf16().get_data()), nullptr, (p_data != nullptr && p_data->also_set_library_path && has_dll_directory_api) ? LOAD_LIBRARY_SEARCH_DEFAULT_DIRS : 0);
@@ -543,6 +568,12 @@ Error OS_Windows::open_dynamic_library(const String &p_path, void *&p_library_ha
 
 	if (cookie) {
 		remove_dll_directory(cookie);
+	}
+	if (cookie_gstreamer) {
+		remove_dll_directory(cookie_gstreamer);
+	}
+	if (cookie_project_bin) {
+		remove_dll_directory(cookie_project_bin);
 	}
 
 	if (p_data != nullptr && p_data->r_resolved_path != nullptr) {
